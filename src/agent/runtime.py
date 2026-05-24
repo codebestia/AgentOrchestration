@@ -1,11 +1,15 @@
 """Agent Runtime — Manages agent process lifecycle."""
 
+import json
 import os
 import signal
 import subprocess
 import logging
+import tempfile
+import time
 from enum import Enum
-from typing import Dict, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -16,19 +20,42 @@ class RuntimeState(Enum):
     RUNNING = "running"
     STOPPING = "stopping"
     CRASHED = "crashed"
+    COMPLETED = "completed"
+    CANCELLED = "cancelled"
+    TIMED_OUT = "timed_out"
+
+
+TERMINAL_STATES = {
+    RuntimeState.STOPPED,
+    RuntimeState.CRASHED,
+    RuntimeState.COMPLETED,
+    RuntimeState.CANCELLED,
+    RuntimeState.TIMED_OUT,
+}
 
 
 class AgentRuntime:
-    def __init__(self):
+    def __init__(self, state_path: Optional[str] = None):
         self._processes: Dict[str, subprocess.Popen] = {}
         self._states: Dict[str, RuntimeState] = {}
+        self._terminal_records: Dict[str, Dict[str, Any]] = {}
+        self.state_path = Path(state_path) if state_path else None
+        if self.state_path and self.state_path.exists():
+            with self.state_path.open() as f:
+                data = json.load(f)
+            self._terminal_records = data.get("terminal_records", {})
+            for agent_id, record in self._terminal_records.items():
+                self._states[agent_id] = RuntimeState(record["state"])
 
-    def start(self, agent_id: str, command: list, env: Optional[Dict] = None) -> bool:
+    def start(self, agent_id: str, command: List[str], env: Optional[Dict] = None) -> bool:
+        if self._states.get(agent_id) in TERMINAL_STATES:
+            logger.warning(f"Agent {agent_id} already has terminal state {self._states[agent_id].value}")
+            return False
         if agent_id in self._processes and self._processes[agent_id].poll() is None:
             logger.warning(f"Agent {agent_id} is already running")
             return False
 
-        self._states[agent_id] = RuntimeState.STARTING
+        self._transition(agent_id, RuntimeState.STARTING)
         process_env = os.environ.copy()
         if env:
             process_env.update(env)
@@ -40,42 +67,135 @@ class AgentRuntime:
                 env=process_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                start_new_session=True,
             )
             self._processes[agent_id] = proc
-            self._states[agent_id] = RuntimeState.RUNNING
+            self._transition(agent_id, RuntimeState.RUNNING)
             logger.info(f"Agent {agent_id} started (PID: {proc.pid})")
             return True
         except Exception as e:
-            self._states[agent_id] = RuntimeState.CRASHED
+            self._record_terminal(agent_id, RuntimeState.CRASHED, reason=str(e))
             logger.error(f"Failed to start agent {agent_id}: {e}")
             return False
 
     def stop(self, agent_id: str, timeout: int = 10) -> bool:
+        return self.cancel(agent_id, timeout=timeout, reason="stop_requested", state=RuntimeState.STOPPED)
+
+    def cancel(
+        self,
+        agent_id: str,
+        timeout: float = 10,
+        reason: str = "cancelled",
+        state: RuntimeState = RuntimeState.CANCELLED,
+    ) -> bool:
         proc = self._processes.get(agent_id)
-        if not proc or proc.poll() is not None:
+        if self._states.get(agent_id) in TERMINAL_STATES:
+            return False
+        if not proc:
+            self._record_terminal(agent_id, state, reason=reason)
+            return True
+
+        returncode = proc.poll()
+        if returncode is not None:
+            terminal = RuntimeState.COMPLETED if returncode == 0 else RuntimeState.CRASHED
+            self._record_terminal(agent_id, terminal, reason="process_already_exited", returncode=returncode)
             return False
 
-        self._states[agent_id] = RuntimeState.STOPPING
-        proc.send_signal(signal.SIGTERM)
+        self._transition(agent_id, RuntimeState.STOPPING)
+        self._record_terminal(agent_id, state, reason=reason)
+        self._send_process_group_signal(proc, signal.SIGTERM)
         try:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            self._send_process_group_signal(proc, signal.SIGKILL)
             proc.wait()
 
-        self._states[agent_id] = RuntimeState.STOPPED
-        logger.info(f"Agent {agent_id} stopped")
+        logger.info(f"Agent {agent_id} cancelled with state {state.value}")
         return True
+
+    def wait(self, agent_id: str, timeout: Optional[float] = None) -> RuntimeState:
+        proc = self._processes.get(agent_id)
+        if not proc:
+            return self.get_state(agent_id)
+        if self._states.get(agent_id) in TERMINAL_STATES:
+            return self._states[agent_id]
+
+        try:
+            returncode = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.cancel(agent_id, timeout=1, reason="run_timeout", state=RuntimeState.TIMED_OUT)
+            return RuntimeState.TIMED_OUT
+
+        terminal = RuntimeState.COMPLETED if returncode == 0 else RuntimeState.CRASHED
+        self._record_terminal(agent_id, terminal, reason="process_exited", returncode=returncode)
+        return terminal
 
     def get_state(self, agent_id: str) -> RuntimeState:
         proc = self._processes.get(agent_id)
-        if proc and proc.poll() is not None:
-            self._states[agent_id] = RuntimeState.CRASHED
+        if proc and proc.poll() is not None and self._states.get(agent_id) not in TERMINAL_STATES:
+            terminal = RuntimeState.COMPLETED if proc.returncode == 0 else RuntimeState.CRASHED
+            self._record_terminal(agent_id, terminal, reason="process_exited", returncode=proc.returncode)
         return self._states.get(agent_id, RuntimeState.STOPPED)
 
     def is_running(self, agent_id: str) -> bool:
         proc = self._processes.get(agent_id)
         return proc is not None and proc.poll() is None
+
+    def get_terminal_record(self, agent_id: str) -> Optional[Dict[str, Any]]:
+        return self._terminal_records.get(agent_id)
+
+    def _transition(self, agent_id: str, next_state: RuntimeState) -> bool:
+        current = self._states.get(agent_id)
+        if current in TERMINAL_STATES:
+            return False
+        self._states[agent_id] = next_state
+        return True
+
+    def _record_terminal(
+        self,
+        agent_id: str,
+        state: RuntimeState,
+        reason: str,
+        returncode: Optional[int] = None,
+    ) -> bool:
+        if agent_id in self._terminal_records:
+            return False
+        record: Dict[str, Any] = {
+            "agent_id": agent_id,
+            "state": state.value,
+            "reason": reason,
+            "recorded_at": time.time(),
+        }
+        if returncode is not None:
+            record["returncode"] = returncode
+        proc = self._processes.get(agent_id)
+        if proc:
+            record["pid"] = proc.pid
+        self._terminal_records[agent_id] = record
+        self._states[agent_id] = state
+        self._persist_terminal_records()
+        return True
+
+    def _persist_terminal_records(self) -> None:
+        if not self.state_path:
+            return
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"terminal_records": self._terminal_records}
+        with tempfile.NamedTemporaryFile("w", dir=self.state_path.parent, delete=False) as f:
+            json.dump(payload, f, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+            temp_name = f.name
+        os.replace(temp_name, self.state_path)
+
+    def _send_process_group_signal(self, proc: subprocess.Popen, sig: int) -> None:
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            return
+        except Exception:
+            if proc.poll() is None:
+                proc.send_signal(sig)
 
 # 2019-01-11T10:56:26 update
 
